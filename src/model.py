@@ -1,13 +1,14 @@
 import math
 import torch
 import torch.nn as nn
-from torch.nn.modules import ReLU
 from tokenizer import FAST
 import torch.nn.functional as F
 
 class Config:
-  D = 128
-  H = 8
+  D = 64
+  H = 4
+  DEPTH = 2
+  FFN_EXPANSION = 2
   T = 100
   BASE = 1000
   TEMP = 0.7
@@ -67,12 +68,11 @@ class block(nn.Module):
     self.norm1 = nn.LayerNorm(d)
     self.norm2 = nn.LayerNorm(d)
     self.attn  = causal_self_attention(rope, config)
+    hidden_dim = d * config.FFN_EXPANSION
     self.ffn = nn.Sequential(
-        nn.Linear(d, d*4),
+        nn.Linear(d, hidden_dim),
         nn.ReLU(),
-        nn.Linear(d*4, d*4),
-        nn.ReLU(),
-        nn.Linear(d*4, d)
+        nn.Linear(hidden_dim, d),
     )
   def forward(self, x):
     x = x + self.attn(self.norm1(x))
@@ -105,18 +105,10 @@ class VLA(nn.Module):
     self.emb_size = tok.vocab_size
     self.emb = nn.Embedding(self.emb_size, config.D)
     self.rgb_enc = RGBEncoder(config)
-    self.blocks = nn.Sequential(
-        block(rope, config),
-        block(rope, config),
-        block(rope, config)
-      )
+    self.blocks = nn.Sequential(*(block(rope, config) for _ in range(config.DEPTH)))
     self.head = nn.Sequential(
         nn.LayerNorm(config.D),
-        nn.Linear(config.D, config.D*3),
-        nn.ReLU(),
-        nn.Linear(config.D*3, config.D*3),
-        nn.ReLU(),
-        nn.Linear(config.D*3, self.emb_size),
+        nn.Linear(config.D, self.emb_size),
       )
   def encoder_img(self, img): return self.rgb_enc(img).unsqueeze(1)
   def forward(self, x, img_enc):

@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from scipy.fft import dct
 from torch.utils.data import DataLoader, Dataset
 from torch.nn.utils.rnn import pad_sequence
+from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from model import Config, VLA
@@ -16,6 +17,7 @@ from tokenizer import FAST
 HORIZON = 10
 FACTOR = 0.01
 EPOCHS = 500
+SAVE_EVERY = 10
 LR = 3e-4
 
 
@@ -52,24 +54,35 @@ def main():
   compiled = torch.compile(model, dynamic=True)
   optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
   epoch = 0
+  last_saved_epoch = None
+  step = 0
   try:
-    for epoch in range(1, EPOCHS + 1):
-      total = 0.0
-      bar = tqdm(loader, desc=f"Epoch {epoch}")
-      for image, tokens in bar:
-        image, tokens = image.to(device), tokens.to(device)
-        logits = compiled(tokens[:, :-1], compiled.encoder_img(image))
-        loss = F.cross_entropy(logits.flatten(0, 1), tokens.flatten(), ignore_index=tok.pad_id)
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
-        total += loss.item()
-        bar.set_postfix(loss=f"{loss.item():.4f}")
-      torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": epoch, "loss": total / len(loader)}, "vla.pt")
+    with SummaryWriter() as writer:
+      for epoch in range(1, EPOCHS + 1):
+        total = 0.0
+        bar = tqdm(loader, desc=f"Epoch {epoch}")
+        for image, tokens in bar:
+          image, tokens = image.to(device), tokens.to(device)
+          logits = compiled(tokens[:, :-1], compiled.encoder_img(image))
+          loss = F.cross_entropy(logits.flatten(0, 1), tokens.flatten(), ignore_index=tok.pad_id)
+          optimizer.zero_grad(set_to_none=True)
+          loss.backward()
+          optimizer.step()
+          step += 1
+          batch_loss = loss.item()
+          total += batch_loss
+          writer.add_scalar("loss/step", batch_loss, step)
+          bar.set_postfix(loss=f"{batch_loss:.4f}")
+        epoch_loss = total / len(loader)
+        writer.add_scalar("loss/epoch", epoch_loss, epoch)
+        if epoch % SAVE_EVERY == 0:
+          torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": epoch, "loss": epoch_loss}, "vla.pt")
+          last_saved_epoch = epoch
   except KeyboardInterrupt:
     print("\nInterrupted")
   finally:
-    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": epoch}, "vla.pt")
+    if last_saved_epoch != epoch:
+      torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": epoch}, "vla.pt")
     print("Saved vla.pt")
 
 
