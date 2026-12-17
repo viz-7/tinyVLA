@@ -1,21 +1,18 @@
-import pickle
 from pathlib import Path
+import os
+import tempfile
 
 import h5py
-import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.fft import dct
 from torch.utils.data import DataLoader, Dataset
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 from model import Config, VLA
-from tokenizer import FAST
+from tokenizer import HORIZON, demo_file, load_tokenizer, quantize
 
-HORIZON = 10
-FACTOR = 0.01
 EPOCHS = 500
 SAVE_EVERY = 10
 LR = 3e-4
@@ -33,7 +30,7 @@ class Demos(Dataset):
     name, start = self.items[index]
     group = self.file[name]
     actions = group["actions"][start:start + HORIZON]
-    values = np.rint(dct(actions, axis=0, norm="ortho") / FACTOR).astype(np.int64).ravel() - self.tok.min
+    values = quantize(actions) - self.tok.min
     tokens = torch.tensor(self.tok.encode(values.tolist()) + [self.tok.eos_id], dtype=torch.long)
     image = torch.from_numpy(group["obs/sensor_data/base_camera/rgb"][start])
     return image, tokens
@@ -44,24 +41,38 @@ def collate(batch, pad_id):
   return torch.stack(images), pad_sequence(tokens, batch_first=True, padding_value=pad_id)
 
 
+def save_checkpoint(model, optimizer, epoch, step, **metrics):
+  checkpoint = {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                "epoch": epoch, "step": step, **metrics}
+  with tempfile.NamedTemporaryFile(dir=".", delete=False) as file:
+    path = Path(file.name)
+  try:
+    torch.save(checkpoint, path)
+    os.replace(path, "vla.pt")
+  finally:
+    path.unlink(missing_ok=True)
+
+
 def main():
-  data = next(Path("demos").rglob("*.h5"))
-  with open(data.with_suffix(".pkl"), "rb") as file: tok = pickle.load(file)
+  data = demo_file(require_tokenizer=True)
+  tok = load_tokenizer(data.with_suffix(".pkl"))
   loader = DataLoader(Demos(data, tok), batch_size=64, shuffle=True,
                       collate_fn=lambda batch: collate(batch, tok.pad_id))
   device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
   model = VLA(tok, Config()).to(device)
   compiled = torch.compile(model, dynamic=True)
   optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
-  epoch = 0
-  last_saved_epoch = None
+  completed_epoch = 0
+  last_saved_step = 0
   step = 0
   try:
     with SummaryWriter() as writer:
       for epoch in range(1, EPOCHS + 1):
-        total = 0.0
+        total_loss = 0.0
+        total_tokens = 0
         bar = tqdm(loader, desc=f"Epoch {epoch}")
         for image, tokens in bar:
+          token_count = (tokens != tok.pad_id).sum().item()
           image, tokens = image.to(device), tokens.to(device)
           logits = compiled(tokens[:, :-1], compiled.encoder_img(image))
           loss = F.cross_entropy(logits.flatten(0, 1), tokens.flatten(), ignore_index=tok.pad_id)
@@ -70,20 +81,20 @@ def main():
           optimizer.step()
           step += 1
           batch_loss = loss.item()
-          total += batch_loss
+          total_loss += batch_loss * token_count
+          total_tokens += token_count
           writer.add_scalar("loss/step", batch_loss, step)
           bar.set_postfix(loss=f"{batch_loss:.4f}")
-        epoch_loss = total / len(loader)
+        epoch_loss = total_loss / total_tokens
         writer.add_scalar("loss/epoch", epoch_loss, epoch)
-        if epoch % SAVE_EVERY == 0:
-          torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": epoch, "loss": epoch_loss}, "vla.pt")
-          last_saved_epoch = epoch
+        completed_epoch = epoch
+        if epoch % SAVE_EVERY == 0 or epoch == EPOCHS:
+          save_checkpoint(model, optimizer, epoch, step, loss=epoch_loss)
+          last_saved_step = step
   except KeyboardInterrupt:
     print("\nInterrupted")
-  finally:
-    if last_saved_epoch != epoch:
-      torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": epoch}, "vla.pt")
-    print("Saved vla.pt")
+    if step != last_saved_step:
+      save_checkpoint(model, optimizer, completed_epoch, step)
 
 
 if __name__ == "__main__": main()

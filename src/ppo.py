@@ -1,5 +1,4 @@
 # PPO rollout, GAE, and update loops adapted from the local CleanRL reference.
-import pickle
 import random
 import time
 from copy import deepcopy
@@ -19,7 +18,7 @@ from torch.distributions.categorical import Categorical
 from torch.utils.tensorboard import SummaryWriter
 
 from model import Config, VLA
-from tokenizer import FACTOR, HORIZON
+from tokenizer import FACTOR, HORIZON, demo_file, load_tokenizer
 
 
 ACTION_DIM = 8
@@ -77,6 +76,9 @@ class PushCubeChunks:
         self.env = gym.make("PushCube-v1", obs_mode="rgb", control_mode="pd_joint_pos", num_envs=num_envs)
         self.num_envs = num_envs
         self.device = self.env.unwrapped.device
+        space = self.env.unwrapped.single_action_space
+        self.action_low = torch.as_tensor(space.low, device=self.device)
+        self.action_high = torch.as_tensor(space.high, device=self.device)
 
     def reset(self, *, seed=None, options=None):
         if options:
@@ -86,7 +88,8 @@ class PushCubeChunks:
         return camera_rgb(obs), {}
 
     def step(self, commands):
-        commands = torch.as_tensor(commands, device=self.device)
+        # FAST samples can reconstruct joint targets outside the controller bounds.
+        commands = torch.as_tensor(commands, device=self.device).clamp(self.action_low, self.action_high)
         chunk_reward = torch.zeros(self.num_envs, device=self.device)
         length = torch.zeros_like(chunk_reward, dtype=torch.long)
         terminated = torch.zeros_like(length, dtype=torch.bool)
@@ -122,11 +125,11 @@ class CPUChunkEnv(gym.Env):
 
     def reset(self, *, seed=None, options=None):
         image, info = self.sim.reset(seed=seed, options=options)
-        return image[0].numpy(), info
+        return image[0].cpu().numpy(), info
 
     def step(self, commands):
         image, reward, terminated, truncated, info = self.sim.step(commands[None])
-        return image[0].numpy(), reward.item(), terminated.item(), truncated.item(), {
+        return image[0].cpu().numpy(), reward.item(), terminated.item(), truncated.item(), {
             "length": info["length"].item(),
             "success": info["success"].item(),
         }
@@ -294,6 +297,7 @@ def train(args, env, agent, optimizer, writer):
         b_inds = np.arange(batch_size)
         clipfracs = []
         for epoch in range(args.update_epochs):
+            stop_for_kl = False
             np.random.shuffle(b_inds)
             for indices in np.array_split(b_inds, args.num_minibatches):
                 mb_inds = torch.as_tensor(indices, device=device)
@@ -334,12 +338,16 @@ def train(args, env, agent, optimizer, writer):
                     entropy_loss = entropy.mean()
                     loss = pg_loss - args.ent_coef * entropy_loss + v_loss * args.vf_coef
 
+                if not warmup and args.target_kl is not None and approx_kl > args.target_kl:
+                    stop_for_kl = True
+                    break
+
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(agent.parameters(), args.max_grad_norm)
                 optimizer.step()
 
-            if not warmup and args.target_kl is not None and approx_kl > args.target_kl:
+            if stop_for_kl:
                 break
 
         y_pred, y_true = values.cpu().numpy(), returns.cpu().numpy()
@@ -376,12 +384,8 @@ def main(args):
 
     tokenizer_path = args.tokenizer
     if tokenizer_path is None:
-        data = next(Path("demos").rglob("*.h5"), None)
-        if data is None:
-            raise FileNotFoundError("No demonstration HDF5 file under demos/. Pass --tokenizer with your FAST pickle.")
-        tokenizer_path = data.with_suffix(".pkl")
-    with tokenizer_path.open("rb") as file:
-        tok = pickle.load(file)
+        tokenizer_path = demo_file(require_tokenizer=True).with_suffix(".pkl")
+    tok = load_tokenizer(tokenizer_path)
     actor = VLA(tok, Config())
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     actor.load_state_dict(checkpoint["model"])

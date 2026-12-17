@@ -54,44 +54,77 @@ class FAST:
     self.vocab = vocab
     self.curId = curId
   def encode(self, chunk) -> list:
-    for i in range(self.num_of_merges):
-      new_chunk = []
+    chunk = list(chunk)
+    base_size = self.curId - len(self.vocab)
+    if any(value < 0 or value >= base_size for value in chunk):
+      raise ValueError("Coefficient outside the tokenizer's trained range")
+    while len(chunk) > 1:
+      # Training assigns lower IDs to earlier merges.
+      rank = min((self.vocab.get(pair, self.curId) for pair in zip(chunk, chunk[1:])), default=self.curId)
+      if rank == self.curId: break
+      merged = []
       i = 0
       while i < len(chunk):
-        if i + 1 < len(chunk):
-          pair = (chunk[i], chunk[i + 1])
-          if pair in self.vocab:
-            new_chunk.append(self.vocab[pair])
-            i += 2
-          else:
-            new_chunk.append(chunk[i])
-            i += 1
+        if i + 1 < len(chunk) and self.vocab.get((chunk[i], chunk[i + 1])) == rank:
+          merged.append(rank)
+          i += 2
         else:
-          new_chunk.append(chunk[i])
+          merged.append(chunk[i])
           i += 1
-      chunk = new_chunk
+      chunk = merged
     return chunk
   def decode(self, chunk) -> list:
-    new_chunk = []
-    rev = {value: key for key, value in self.vocab.items()}
-    for c in chunk:
-      if c == self.eos_id: break
-      if c in rev: new_chunk.extend(self.decode(rev[c]))
-      else: new_chunk.append(c)
-    return new_chunk
+    values = []
+    pairs = {value: key for key, value in self.vocab.items()}
+    for token in chunk:
+      if token == self.eos_id: break
+      if token == self.pad_id: continue
+      pending = [token]
+      while pending:
+        value = pending.pop()
+        if value in pairs:
+          left, right = pairs[value]
+          pending.extend((right, left))
+        else:
+          values.append(value)
+    return values
 
 FACTOR = 0.01
 NUM_OF_MERGES = 500
 HORIZON = 10
 
+def quantize(actions):
+  return np.rint(dct(actions, axis=0, norm="ortho") / FACTOR).astype(np.int64).ravel()
+
+
+class _TokenizerUnpickler(pickle.Unpickler):
+  def find_class(self, module, name):
+    if module == "__main__" and name == "FAST":
+      return FAST
+    return super().find_class(module, name)
+
+
+def load_tokenizer(path):
+  with Path(path).open("rb") as file:
+    return _TokenizerUnpickler(file).load()
+
+
+def demo_file(require_tokenizer=False):
+  for path in sorted(Path("demos").rglob("*.h5")):
+    if not require_tokenizer or path.with_suffix(".pkl").is_file():
+      return path
+  raise FileNotFoundError("No matching demonstration file found under demos/")
+
+
 def build_tokenizer(file=None):
-  file = Path(file) if file else next(Path("demos/PushCube-v1/motionplanning").glob("*.h5"))
+  file = Path(file) if file else demo_file()
   chunks = []
   with h5py.File(file) as source:
     for name in source:
       actions = source[name]["actions"][()]
       for start in range(0, len(actions) - HORIZON + 1, HORIZON):
-        chunks.append(np.rint(dct(actions[start:start + HORIZON], axis=0, norm="ortho") / FACTOR).astype(np.int64).ravel().tolist())
+        chunks.append(quantize(actions[start:start + HORIZON]).tolist())
+  if not chunks: raise ValueError(f"No complete {HORIZON}-step action chunks in {file}")
   mi = min(min(chunk) for chunk in chunks)
   ma = max(max(chunk) for chunk in chunks)
   chunks = [[token - mi for token in chunk] for chunk in chunks]
@@ -99,8 +132,11 @@ def build_tokenizer(file=None):
   fast = FAST(NUM_OF_MERGES)
   fast.train_bpe(chunks, mi, ma)
   compression = 100 * (1 - sum(map(len, chunks)) / original_size)
-  print(f"Compression: {compression:.2f}%\nVocab size: {len(fast.vocab)}")
+  print(f"Compression: {compression:.2f}%\nVocab size: {fast.vocab_size}")
   with open(file.with_suffix(".pkl"), "wb") as output: pickle.dump(fast, output)
   return fast
 
-if __name__ == "__main__": build_tokenizer()
+if __name__ == "__main__":
+  # Pickle the importable tokenizer.FAST class when invoked as a script.
+  from tokenizer import build_tokenizer as build
+  build()

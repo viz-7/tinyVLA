@@ -9,7 +9,7 @@ Supports FAST tokenizer, causal self attention, RoPe, etc...
 
 ## Pretraining
 
-With the demonstration HDF5 file and its matching tokenizer `.pkl` under `demos/`, run
+Place the demonstration HDF5 file under `demos/`. Run `uv run python src/tokenizer.py` to train the FAST tokenizer and write its matching `.pkl` beside the HDF5 file. Then run
 `uv run python src/pretrain.py` from the repository root. The script saves `vla.pt`
 every 10 epochs and at the end of training. It logs batch and epoch loss to TensorBoard under `runs/`.
 

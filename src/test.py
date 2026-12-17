@@ -1,7 +1,5 @@
-import pickle
 import json
 import time
-from pathlib import Path
 
 import gymnasium as gym
 import mani_skill.envs
@@ -10,10 +8,7 @@ import torch
 from scipy.fft import idct
 
 from model import Config, VLA
-from tokenizer import FAST
-
-HORIZON = 10
-FACTOR = 0.01
+from tokenizer import FACTOR, HORIZON, demo_file, load_tokenizer
 EPISODES = 10
 
 
@@ -46,8 +41,8 @@ def predict(model, image, tok, device):
 
 
 def main():
-  data = next(Path("demos").rglob("*.h5"))
-  with open(data.with_suffix(".pkl"), "rb") as file: tok = pickle.load(file)
+  data = demo_file(require_tokenizer=True)
+  tok = load_tokenizer(data.with_suffix(".pkl"))
   with open(data.with_suffix(".json")) as file: seeds = [x["episode_seed"] for x in json.load(file)["episodes"][:EPISODES]]
   device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
   model = VLA(tok, Config()).to(device)
