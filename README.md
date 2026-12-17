@@ -15,5 +15,18 @@ every 10 epochs and at the end of training. It logs batch and epoch loss to Tens
 
 To view the loss curves, run `uv run tensorboard --logdir runs` from the repository root.
 
+## PPO fine-tuning
+
+Run `uv run python src/ppo.py --checkpoint vla.pt --num-envs 4` to fine-tune on PushCube. The script
+uses the tokenizer beside the demonstration HDF5 by default. Pass `--tokenizer` to
+select the matching FAST pickle explicitly.
+
+The critic starts from the pretrained VLA with a new scalar value head. By default,
+the first three rollouts train only the critic, then GAE and PPO train the actor and
+critic together. Each rollout collects `--num-steps` FAST action chunks per environment
+and shuffles them together for training. Parallel simulation uses ManiSkill's CUDA backend
+on CUDA or separate simulator processes on CPU. Use `--num-envs 1` for a single simulator.
+The script logs to TensorBoard and saves the actor, critic, and optimizer to `ppo.pt`.
+
 ## TODO
 * Add action expert and flow matching training.
