@@ -1,7 +1,7 @@
 import math
 import torch
 import torch.nn as nn
-from tokenizer import FAST
+from tokenizer import ACTION_DIM, FACTOR, HORIZON, FAST, demo_file, load_tokenizer
 import torch.nn.functional as F
 
 class Config:
@@ -115,8 +115,24 @@ class VLA(nn.Module):
     x = self.emb(x)
     x = self.blocks(torch.cat([img_enc, x], dim=-2))
     return self.head(x)
-  def sample(self, logits):
-    with torch.no_grad():
-      logits = logits[:, -1, :] / self.config.TEMP
-      probs = F.softmax(logits, dim=-1)
-      return torch.multinomial(probs, num_samples=1)
+
+  def action_spec(self):
+    return {"min": self.tok.min, "merges": self.tok.vocab, "vocab_size": self.emb_size,
+            "factor": FACTOR, "horizon": HORIZON, "action_dim": ACTION_DIM}
+
+  def checkpoint(self):
+    return {"model": self.state_dict(), "action_spec": self.action_spec()}
+
+  def load_checkpoint(self, checkpoint):
+    if checkpoint.get("action_spec") != self.action_spec():
+      raise ValueError("Missing or incompatible FAST metadata. Use the matching tokenizer and a new checkpoint.")
+    self.load_state_dict(checkpoint["model"])
+
+
+def load_actor(path, tokenizer_path=None):
+  if tokenizer_path is None:
+    tokenizer_path = demo_file(require_tokenizer=True).with_suffix(".pkl")
+  actor = VLA(load_tokenizer(tokenizer_path), Config())
+  checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+  actor.load_checkpoint(checkpoint)
+  return actor

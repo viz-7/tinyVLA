@@ -23,36 +23,52 @@ class FAST:
   @property
   def vocab_size(self):
     return self.curId + 2
-  def train_bpe(self, chunks: list, mi, ma):
-    vocab = {}
-    curId = ma - mi + 1
-    self.min = mi
-    for merge in tqdm(range(self.num_of_merges), desc="Training BPE"):
-      localPairs = {}
-      for chunk in chunks:
-        for i in range(len(chunk)-1):
-          pair = (chunk[i], chunk[i+1])
-          if pair in localPairs: localPairs[pair] += 1
-          else: localPairs[pair] = 1
-      if not localPairs: break
-      highest_key, highest_value = max(localPairs.items(), key=lambda item: item[1])
-      mergeId = curId
-      vocab[highest_key] = mergeId
-      curId += 1
-      for chunk_index in range(len(chunks)):
-        new_chunk = []
-        chunk = chunks[chunk_index]
-        i = 0
-        while i < len(chunk):
-          if i + 1 < len(chunk) and (chunk[i], chunk[i + 1]) == highest_key:
-            new_chunk.append(mergeId)
-            i += 2
-          else:
-            new_chunk.append(chunk[i])
-            i += 1
-        chunks[chunk_index] = new_chunk
-    self.vocab = vocab
-    self.curId = curId
+
+  def train_bpe(self, chunks, mi, ma):
+    self.min = int(mi)
+    self.curId = int(ma) - self.min + 1
+    self.vocab = {}
+    # A separator keeps adjacent action windows independent during merges.
+    separator = self.curId + self.num_of_merges
+    base = separator + 1
+    if isinstance(chunks, list):
+      tokens = np.array([v for row in chunks for v in (*row, separator)], dtype=np.int64)
+    else:
+      tokens = np.full((len(chunks), chunks.shape[1] + 1), separator, dtype=np.int64)
+      tokens[:, :-1] = chunks
+      tokens = tokens.ravel()
+    for _ in tqdm(range(self.num_of_merges), desc="Training BPE"):
+      # Pack each pair as one integer. Exclude pairs touching a separator.
+      pairs = tokens[:-1] * base + tokens[1:]
+      pairs[(tokens[:-1] == separator) | (tokens[1:] == separator)] = separator
+      if not pairs.size: break
+      if base <= 3000:
+        counts = np.bincount(pairs, minlength=base)
+        counts[separator] = 0
+        # Take the first occurrence to preserve the original tie break.
+        best = pairs[counts[pairs].argmax()]
+      else:
+        # Avoid a dense quadratic histogram for wide coefficient ranges.
+        ids, first, counts = np.unique(pairs, return_index=True, return_counts=True)
+        counts[ids == separator] = 0
+        best = pairs[first[counts == counts.max()].min()]
+      if best == separator: break
+      left, right = divmod(int(best), base)
+      positions = np.flatnonzero(pairs == best)
+      if left == right:
+        # For a run of identical tokens, merge from the left without overlap.
+        starts = np.r_[True, np.diff(positions) != 1]
+        offsets = np.arange(len(positions))
+        run_start = np.maximum.accumulate(np.where(starts, offsets, 0))
+        positions = positions[(offsets - run_start) % 2 == 0]
+      self.vocab[left, right] = self.curId
+      tokens[positions] = self.curId
+      tokens = np.delete(tokens, positions + 1)
+      self.curId += 1
+    if isinstance(chunks, list):
+      chunks[:] = [row[:-1].tolist() for row in np.split(tokens, np.flatnonzero(tokens == separator) + 1)[:-1]]
+    return len(tokens) - len(chunks)
+
   def encode(self, chunk) -> list:
     chunk = list(chunk)
     base_size = self.curId - len(self.vocab)
@@ -92,9 +108,18 @@ class FAST:
 FACTOR = 0.01
 NUM_OF_MERGES = 500
 HORIZON = 10
+ACTION_DIM = 8
+
+
+def chunk_starts(length):
+  yield from range(0, length - HORIZON + 1, HORIZON)
+  if length >= HORIZON and length % HORIZON:
+    yield length - HORIZON
+
 
 def quantize(actions):
-  return np.rint(dct(actions, axis=0, norm="ortho") / FACTOR).astype(np.int64).ravel()
+  coeffs = dct(actions, axis=-2, norm="ortho")
+  return np.rint(coeffs / FACTOR).astype(np.int32).reshape(*actions.shape[:-2], -1)
 
 
 class _TokenizerUnpickler(pickle.Unpickler):
@@ -110,28 +135,34 @@ def load_tokenizer(path):
 
 
 def demo_file(require_tokenizer=False):
-  for path in sorted(Path("demos").rglob("*.h5")):
-    if not require_tokenizer or path.with_suffix(".pkl").is_file():
-      return path
-  raise FileNotFoundError("No matching demonstration file found under demos/")
+  # The merged dataset can coexist with smaller worker shards.
+  path = max(Path("demos").rglob("*.h5"), key=lambda p: p.stat().st_size, default=None)
+  if path is None:
+    raise FileNotFoundError("No demonstration file found under demos/")
+  if require_tokenizer and not path.with_suffix(".pkl").is_file():
+    raise FileNotFoundError(f"Run src/tokenizer.py to train the tokenizer for {path}")
+  return path
 
 
 def build_tokenizer(file=None):
   file = Path(file) if file else demo_file()
-  chunks = []
+  print(f"Training tokenizer on {file}")
+  batches = []
   with h5py.File(file) as source:
-    for name in source:
-      actions = source[name]["actions"][()]
-      for start in range(0, len(actions) - HORIZON + 1, HORIZON):
-        chunks.append(quantize(actions[start:start + HORIZON]).tolist())
-  if not chunks: raise ValueError(f"No complete {HORIZON}-step action chunks in {file}")
-  mi = min(min(chunk) for chunk in chunks)
-  ma = max(max(chunk) for chunk in chunks)
-  chunks = [[token - mi for token in chunk] for chunk in chunks]
-  original_size = sum(map(len, chunks))
+    for group in tqdm(source.values(), total=len(source), desc="Reading episodes"):
+      actions = group["actions"][()]
+      starts = np.fromiter(chunk_starts(len(actions)), dtype=np.intp)
+      if starts.size:
+        windows = actions[starts[:, None] + np.arange(HORIZON)]
+        batches.append(quantize(windows))
+    print(f"Using {sum(map(len, batches)):,} chunks from {len(batches):,}/{len(source):,} episodes")
+  if not batches: raise ValueError(f"No complete {HORIZON}-step action chunks in {file}")
+  chunks = np.concatenate(batches)
+  mi, ma = int(chunks.min()), int(chunks.max())
+  chunks -= mi
   fast = FAST(NUM_OF_MERGES)
-  fast.train_bpe(chunks, mi, ma)
-  compression = 100 * (1 - sum(map(len, chunks)) / original_size)
+  encoded_size = fast.train_bpe(chunks, mi, ma)
+  compression = 100 * (1 - encoded_size / chunks.size)
   print(f"Compression: {compression:.2f}%\nVocab size: {fast.vocab_size}")
   with open(file.with_suffix(".pkl"), "wb") as output: pickle.dump(fast, output)
   return fast
